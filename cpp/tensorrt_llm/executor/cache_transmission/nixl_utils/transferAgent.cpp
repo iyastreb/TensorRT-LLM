@@ -1782,12 +1782,20 @@ std::unique_ptr<TransferStatus> NixlTransferAgent::trySubmitPreparedTransfer(Tra
         || src.getDescs().size() > static_cast<size_t>(std::numeric_limits<int>::max()) || mLocalVramRegionInfo.empty()
         || remoteIt == mRemoteVramRegionInfo.end() || remoteIt->second.empty())
     {
+        TLLM_LOG_WARNING_ONCE("nixl_strided_ineligible",
+            "NixlTransferAgent(%s): request to %s is not eligible for strided lists (%zu src, %zu dst descriptors, "
+            "local regions %zu); using per-request lists",
+            mName.c_str(), request.getRemoteName().c_str(), src.getDescs().size(), dst.getDescs().size(),
+            mLocalVramRegionInfo.size());
         return nullptr;
     }
     for (size_t i = 0; i < src.getDescs().size(); ++i)
     {
         if (src.getDescs()[i].getLen() != dst.getDescs()[i].getLen())
         {
+            TLLM_LOG_WARNING_ONCE("nixl_strided_length_mismatch",
+                "NixlTransferAgent(%s): source and destination descriptor lengths differ; using per-request lists",
+                mName.c_str());
             return nullptr;
         }
     }
@@ -1820,7 +1828,23 @@ std::unique_ptr<TransferStatus> NixlTransferAgent::trySubmitPreparedTransfer(Tra
     auto remoteIndices = selectIndices(cached->remote, dst.getDescs(), remoteIt->second, remoteLayout);
     if (!localIndices || !remoteIndices)
     {
+        TLLM_LOG_WARNING_ONCE("nixl_strided_no_indices",
+            "NixlTransferAgent(%s): no strided layout covers a request to %s (%zu descriptors, local %d, remote %d); "
+            "using per-request lists",
+            mName.c_str(), request.getRemoteName().c_str(), src.getDescs().size(), localIndices ? 1 : 0,
+            remoteIndices ? 1 : 0);
         return nullptr;
+    }
+    // Logged whenever a side's strided list is built or rebuilt; transfers in between reuse it by index.
+    if (localLayout || remoteLayout)
+    {
+        TLLM_LOG_INFO("NixlTransferAgent(%s): strided lists for %s: local %s (%zu runs), remote %s (%zu runs), request of "
+                      "%zu descriptors",
+            mName.c_str(), request.getRemoteName().c_str(), localLayout ? "rebuilt" : "reused",
+            localLayout ? localLayout->getRuns().size() : cached->local->getLayout().getRuns().size(),
+            remoteLayout ? "rebuilt" : "reused",
+            remoteLayout ? remoteLayout->getRuns().size() : cached->remote->getLayout().getRuns().size(),
+            src.getDescs().size());
     }
     if ((localLayout
             && !PreparedTransfer::prepare(
