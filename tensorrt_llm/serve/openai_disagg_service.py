@@ -194,6 +194,17 @@ class OpenAIDisaggregatedService(OpenAIService):
                     disagg_request_id = ctx_response_disagg_params.disagg_request_id
                     if hooks:
                         hooks.on_disagg_request_id(disagg_request_id)
+                if os.environ.get("TRTLLM_DISAGG_MSG_TRACE") == "1":
+                    # What the context server hands to the generation server through the router.
+                    params_json = ctx_response_disagg_params.model_dump_json(exclude_none=True)
+                    token_ids = getattr(ctx_response, "prompt_token_ids", None)
+                    token_ids_b64 = getattr(ctx_response, "prompt_token_ids_b64", None)
+                    logger.info(
+                        f"[disagg-http] id={disagg_request_id} disaggregated_params={len(params_json)} B "
+                        f"prompt_token_ids={None if token_ids is None else len(token_ids)} "
+                        f"prompt_token_ids_b64={None if token_ids_b64 is None else len(token_ids_b64)} "
+                        f"params={params_json[:600]}"
+                    )
                 gen_req = self._get_gen_request(request, ctx_response, disagg_request_id)
             except Exception:
                 if gen_server:
