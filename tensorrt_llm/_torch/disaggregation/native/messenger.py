@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import os
+import re
+import time
 from abc import ABC, abstractmethod
 from threading import Event, Lock, Thread
 from typing import Callable, Optional
@@ -8,6 +11,19 @@ import zmq
 
 from tensorrt_llm import logger
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
+
+
+# TRTLLM_DISAGG_MSG_TRACE=1 logs every control message with its type and size.
+_MSG_TRACE = os.environ.get("TRTLLM_DISAGG_MSG_TRACE") == "1"
+_MSG_TYPE = re.compile(rb"[A-Z][A-Z_]{2,47}")
+
+
+def _trace_message(direction: str, mode: str, endpoint: Optional[str], frames: list[bytes]) -> None:
+    kind = next((f for f in frames[:2] if _MSG_TYPE.fullmatch(f)), b"?")
+    logger.info(
+        f"[disagg-msg] {direction} {mode} {endpoint} type={kind.decode()} "
+        f"bytes={sum(len(f) for f in frames)} frames={[len(f) for f in frames]} t={time.time():.6f}"
+    )
 
 
 class MessengerInterface(ABC):
@@ -120,13 +136,18 @@ class ZMQMessenger(MessengerInterface):
         pass
 
     def send(self, messages: list[bytes], recipient: Optional[bytes] = None) -> None:
+        if _MSG_TRACE:
+            _trace_message("tx", self._mode, self._endpoint, messages)
         if recipient:
             self._socket.send_multipart([recipient] + messages)
         else:
             self._socket.send_multipart(messages)
 
     def receive(self) -> list[bytes]:
-        return self._socket.recv_multipart()
+        messages = self._socket.recv_multipart()
+        if _MSG_TRACE:
+            _trace_message("rx", self._mode, self._endpoint, messages)
+        return messages
 
     def poll(self, timeout_ms: int) -> bool:
         """Wait up to ``timeout_ms`` for an inbound message; True when one can be received."""

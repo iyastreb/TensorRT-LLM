@@ -26,6 +26,8 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <cuda.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -1068,7 +1070,23 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
     auto [xferSrc, xferDst] = VmmDescSplitter::splitAndCoalesceTransferDescs(request.getSrcDescs(),
         request.getDstDescs(), mLocalVramRegionInfo, remoteRegionMap, !common::getEnvNixlDisableCoalesce());
 
+    static bool const kMsgTrace = [] {
+        char const* value = std::getenv("TRTLLM_DISAGG_MSG_TRACE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    auto const traceStart = std::chrono::steady_clock::now();
     auto status = postXferRequest(request.getOp(), xferSrc, xferDst, request.getRemoteName(), request.getSyncMessage());
+    if (kMsgTrace)
+    {
+        size_t bytes = 0;
+        for (auto const& desc : xferSrc.getDescs())
+        {
+            bytes += desc.getLen();
+        }
+        TLLM_LOG_INFO("[disagg-xfer] nixl write to %s: fragments=%zu descriptors=%zu bytes=%zu create_post_ms=%.3f",
+            request.getRemoteName().c_str(), request.getSrcDescs().getDescs().size(), xferSrc.getDescs().size(), bytes,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - traceStart).count());
+    }
     TLLM_CHECK_WITH_INFO(status != nullptr,
         " rank: %d createXferReq failed (see warning above) selfname: %s remoteAgent name: %s", mRank, mName.c_str(),
         request.getRemoteName().c_str());

@@ -27,6 +27,7 @@ agent; the per-fragment agent path relies on the same invariant."""
 import os
 import struct
 import threading
+import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -276,10 +277,16 @@ class DirectStoreWriter:
                     return self._peers[peer_name]
             pools: Optional[PeerPools] = None
             try:
+                t0 = time.perf_counter()
                 payload = fetch()
+                t1 = time.perf_counter()
                 if payload:
                     pools = PeerPools(payload, self._device_id)
-                    logger.info(f"[kv-bounce] direct store: mapped the cache pools of {peer_name}")
+                    logger.info(
+                        f"[kv-bounce] direct store: mapped the cache pools of {peer_name} "
+                        f"(handles {len(payload)} B, fetch {(t1 - t0) * 1e3:.1f} ms, "
+                        f"map {(time.perf_counter() - t1) * 1e3:.1f} ms)"
+                    )
                 else:
                     logger.warning(
                         f"[kv-bounce] direct store: {peer_name} did not export its cache pools; "
@@ -341,6 +348,7 @@ class DirectStoreWriter:
         from .gather_scatter import copy_fragments_capped
 
         stream = self._stream()
+        t0 = time.perf_counter()
         try:
             copy_fragments_capped(
                 local_dst,
@@ -354,7 +362,14 @@ class DirectStoreWriter:
             # reads ours: drain it before the caller reports the failure or releases anything.
             cudart.cudaStreamSynchronize(stream)
             raise
+        t1 = time.perf_counter()
         CUASSERT(cudart.cudaStreamSynchronize(stream))
+        if os.environ.get("TRTLLM_DISAGG_MSG_TRACE") == "1":
+            logger.info(
+                f"[disagg-xfer] direct-store to {peer_name}: fragments={len(sizes)} "
+                f"bytes={int(np.sum(sizes))} launch_ms={(t1 - t0) * 1e3:.3f} "
+                f"sync_ms={(time.perf_counter() - t1) * 1e3:.3f} t={time.time():.6f}"
+            )
         return True
 
     def close(self) -> None:
