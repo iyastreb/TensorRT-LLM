@@ -1038,6 +1038,8 @@ class PyExecutor:
     # iteration, and how many applications it logged. Declared on the class so
     # instances built without __init__ read them too.
     _pp_follower_early_release = False
+    # TRTLLM_PP_EARLY_STAGE_SEND=1: a follower stage opens a prompt's KV send when it launches the last chunk.
+    _pp_early_stage_send = os.environ.get("TRTLLM_PP_EARLY_STAGE_SEND") == "1"
     _pp_early_released: Optional[Dict[int, tuple]] = None
     _pp_early_release_logs = 0
     _pp_early_release_in_batch_warned = False
@@ -6024,6 +6026,13 @@ class PyExecutor:
                     )
 
                     self.micro_batches[microbatch_id] = batch_state
+
+                    if (self._pp_early_stage_send and self.dist.rank != 0
+                            and self.kv_cache_transceiver
+                            and scheduled_batch.context_requests_last_chunk):
+                        self.disagg.publish_context_early(
+                            scheduled_batch.context_requests_last_chunk,
+                            sample_state.sampler_event)
 
                 # Stage 1.2: Sync sampler for previous microbatch to start new sample state comm chain.
                 # For last PP rank, we must synchronize the previous batch

@@ -767,6 +767,19 @@ class DisaggTransferCoordinator:
             ):
                 self._transceiver.commit_blocks_for_reuse(request)
 
+    def publish_context_early(self, requests: List[LlmRequest], source_ready) -> None:
+        """Open the KV sends of context-only requests whose last chunk this stage has just launched."""
+        publish = getattr(self._transceiver, "publish_context_early", None)
+        if publish is None or getattr(self, "_kv_pool_gate", None) is not None:
+            return
+        cancel_pending_ids = set(self._registry.canceled_request_ids())
+        for req in requests:
+            if not req.is_context_only_request or req.is_finished_due_to_cancellation:
+                continue
+            request_id = req.parent_request_id if req.is_child else req.py_request_id
+            if request_id not in cancel_pending_ids:
+                publish(req, source_ready)
+
     def send_completed_context(self, requests: List[LlmRequest]) -> None:
         """Start async KV sends for finished context-only requests."""
         gate = getattr(self, "_kv_pool_gate", None)
@@ -1290,6 +1303,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
         return None
 
     def check_transfer_timeouts(self, only_with_context_sends: bool = False) -> None:
+        return None
+
+    def publish_context_early(self, requests: List[LlmRequest], source_ready) -> None:
         return None
 
     def send_completed_context(self, requests: List[LlmRequest]) -> None:

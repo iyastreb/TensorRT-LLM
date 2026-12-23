@@ -1421,6 +1421,43 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             ),
         )
 
+    def publish_context_early(self, req: LlmRequest, source_ready: Any) -> bool:
+        """TRTLLM_PP_EARLY_STAGE_SEND=1: open this stage's send of a request whose last chunk it has just launched.
+
+        A follower stage otherwise opens it when the executed batch reaches it, one stage time later per stage, and
+        the generation side's write request waits for that. The write waits for ``source_ready`` (the forward).
+        """
+        if not self._pp_lagged_consensus or self.pipeline_transfer_enabled:
+            return False
+        if getattr(self, "_fp4_mla_bridge_enabled", False) or _dflash_state() is not None:
+            return False
+        if os.environ.get(_KV_DIGEST_DIR_ENV) or req.py_kv_send_session_retired:
+            return False
+        rid = get_unique_rid(req)
+        if rid is None or rid in self._send_sessions:
+            return False
+        session = self._get_or_create_send_session(req)
+        if session is None:
+            return False
+        extent = self._create_cache_extent(req)
+        session._source_ready = source_ready
+        session._early_extent = extent.local
+        PeerPublish(session, req).publish(extent)
+        return True
+
+    def _check_early_extent(self, req: LlmRequest, early: Chunk) -> None:
+        """Warn when the blocks published early are not the ones this request holds at its regular send point."""
+        late = self._describe_local(req)
+        changed = sum(
+            int(np.count_nonzero((b >= 0) & (a != b))) if a.shape == b.shape else int(b.size)
+            for a, b in zip(early.block_ids_per_layer_groups, late.block_ids_per_layer_groups)
+        )
+        if changed:
+            logger.warning(
+                f"[early-stage-send] rank {self._dist.rank} rid={get_unique_rid(req)}: {changed} block(s) "
+                "differ from the early publication"
+            )
+
     @nvtx_range("KvCacheTransceiverV2.respond_and_send_async")
     def respond_and_send_async(self, req: LlmRequest) -> None:
         """Send the request's next KV slice to the generation server."""
@@ -1434,6 +1471,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         assert rid is not None
         session = self._get_or_create_send_session(req)
         if session is None:
+            return
+        early = getattr(session, "_early_extent", None)
+        if early is not None:
+            # The piece went out when this stage launched the last chunk (publish_context_early).
+            self._check_early_extent(req, early)
+            self._finalize_send(req, session)
+            req.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
             return
         bridge_enabled = getattr(self, "_fp4_mla_bridge_enabled", False)
         if bridge_enabled:

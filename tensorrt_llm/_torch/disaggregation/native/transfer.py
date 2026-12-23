@@ -1944,6 +1944,10 @@ class Sender(SenderBase):
             return
         assert write_meta.slice_id is not None
         task = session.kv_tasks[write_meta.slice_id]
+        source_ready = getattr(task, "_source_ready", None)
+        if source_ready is not None:
+            # Published when this stage launched the forward (TRTLLM_PP_EARLY_STAGE_SEND): read after it ends.
+            source_ready.synchronize()
         timer = task._perf_timer
         if timer:
             timer.record_push_end(write_meta.peer_rank)
@@ -3219,6 +3223,7 @@ class TxSession(TxSessionBase):
             )
             task._unique_rid = self.disagg_request_id
             task.bind_logical_outcomes(self._logical_outcomes)
+            task._source_ready = getattr(self, "_source_ready", None)
             self.kv_tasks.append(task)
             self._has_last_slice |= chunk.is_last
             if self._retirement is not None and self._has_last_slice:
