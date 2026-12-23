@@ -1067,6 +1067,7 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
     auto remoteIt = mRemoteVramRegionInfo.find(request.getRemoteName());
     auto const& remoteRegionMap = (remoteIt != mRemoteVramRegionInfo.end()) ? remoteIt->second : kEmptyMap;
 
+    auto const splitStart = std::chrono::steady_clock::now();
     auto [xferSrc, xferDst] = VmmDescSplitter::splitAndCoalesceTransferDescs(request.getSrcDescs(),
         request.getDstDescs(), mLocalVramRegionInfo, remoteRegionMap, !common::getEnvNixlDisableCoalesce());
 
@@ -1083,9 +1084,11 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
         {
             bytes += desc.getLen();
         }
-        TLLM_LOG_INFO("[disagg-xfer] nixl write to %s: fragments=%zu descriptors=%zu bytes=%zu create_post_ms=%.3f",
+        TLLM_LOG_INFO("[disagg-xfer] nixl write to %s: fragments=%zu descriptors=%zu bytes=%zu create_post_ms=%.3f "
+                      "split_ms=%.3f",
             request.getRemoteName().c_str(), request.getSrcDescs().getDescs().size(), xferSrc.getDescs().size(), bytes,
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - traceStart).count());
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - traceStart).count(),
+            std::chrono::duration<double, std::milli>(traceStart - splitStart).count());
     }
     TLLM_CHECK_WITH_INFO(status != nullptr,
         " rank: %d createXferReq failed (see warning above) selfname: %s remoteAgent name: %s", mRank, mName.c_str(),
@@ -1112,13 +1115,21 @@ std::unique_ptr<TransferStatus> NixlTransferAgent::postXferRequest(TransferOp op
         reqParams = &notifParams;
     }
 
+    static bool const kMsgTrace = [] {
+        char const* value = std::getenv("TRTLLM_DISAGG_MSG_TRACE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    auto const convertStart = std::chrono::steady_clock::now();
+    auto const nixlSrc = NixlHelper::convertXferDist(srcDescs);
+    auto const nixlDst = NixlHelper::convertXferDist(dstDescs);
+    auto const createStart = std::chrono::steady_clock::now();
     nixl_status_t status;
     nixlXferReqH* handle = nullptr;
     {
         NVTX3_SCOPED_RANGE(createXferReq);
-        status = mRawAgent->createXferReq(NixlHelper::convert(op), NixlHelper::convertXferDist(srcDescs),
-            NixlHelper::convertXferDist(dstDescs), remoteName, handle, reqParams);
+        status = mRawAgent->createXferReq(NixlHelper::convert(op), nixlSrc, nixlDst, remoteName, handle, reqParams);
     }
+    auto const postStart = std::chrono::steady_clock::now();
     if (status != NIXL_SUCCESS)
     {
         TLLM_LOG_WARNING("NixlTransferAgent(%s): createXferReq to %s failed: %s", mName.c_str(), remoteName.c_str(),
@@ -1132,6 +1143,12 @@ std::unique_ptr<TransferStatus> NixlTransferAgent::postXferRequest(TransferOp op
     {
         NVTX3_SCOPED_RANGE(postXferReq);
         status = mRawAgent->postXferReq(handle, reqParams);
+    }
+    if (kMsgTrace)
+    {
+        auto const ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+        TLLM_LOG_INFO("[disagg-xfer] nixl post to %s: convert_ms=%.3f create_ms=%.3f post_ms=%.3f", remoteName.c_str(),
+            ms(convertStart, createStart), ms(createStart, postStart), ms(postStart, std::chrono::steady_clock::now()));
     }
     if (status != NIXL_SUCCESS && status != NIXL_IN_PROG)
     {
